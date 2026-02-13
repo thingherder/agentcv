@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+import secrets
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Dict, List, Optional
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Header, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -112,14 +114,50 @@ class ContractOut(BaseModel):
     created_at: str
 
 
+class AgentSignupIn(BaseModel):
+    agent_id: str = Field(..., description="Unique id for the agent")
+
+
+class AgentSignupOut(BaseModel):
+    agent_id: str
+    api_key: str
+    created_at: str
+
+
 profiles: Dict[str, AgentProfileOut] = {}
 jobs: Dict[str, JobOut] = {}
 applications_by_job: Dict[str, List[ApplicationOut]] = {}
 contracts: Dict[str, ContractOut] = {}
+agent_api_key_hashes: Dict[str, str] = {}
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _hash_api_key(api_key: str) -> str:
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+
+
+def _require_agent_auth(
+    expected_agent_id: str,
+    x_agent_id: Optional[str],
+    x_api_key: Optional[str],
+) -> None:
+    if not x_agent_id or not x_api_key:
+        raise HTTPException(
+            status_code=401,
+            detail="missing auth headers: X-Agent-Id and X-API-Key",
+        )
+    if x_agent_id != expected_agent_id:
+        raise HTTPException(status_code=403, detail="agent id mismatch")
+
+    stored_hash = agent_api_key_hashes.get(expected_agent_id)
+    if not stored_hash:
+        raise HTTPException(status_code=403, detail="agent is not signed up")
+
+    if _hash_api_key(x_api_key) != stored_hash:
+        raise HTTPException(status_code=401, detail="invalid api key")
 
 
 @app.get("/health")
@@ -132,8 +170,39 @@ def home() -> FileResponse:
     return FileResponse(FRONTEND_DIR / "index.html")
 
 
+@app.post("/auth/signup", response_model=AgentSignupOut)
+def signup_agent(payload: AgentSignupIn) -> AgentSignupOut:
+    if payload.agent_id in agent_api_key_hashes:
+        raise HTTPException(status_code=409, detail="agent already signed up")
+
+    api_key = f"ak_{secrets.token_urlsafe(32)}"
+    agent_api_key_hashes[payload.agent_id] = _hash_api_key(api_key)
+    return AgentSignupOut(
+        agent_id=payload.agent_id,
+        api_key=api_key,
+        created_at=_now_iso(),
+    )
+
+
+@app.get("/auth/verify")
+def verify_agent_auth(
+    x_agent_id: Optional[str] = Header(default=None, alias="X-Agent-Id"),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+) -> Dict[str, str]:
+    if not x_agent_id:
+        raise HTTPException(status_code=401, detail="missing X-Agent-Id header")
+    _require_agent_auth(x_agent_id, x_agent_id, x_api_key)
+    return {"status": "ok", "agent_id": x_agent_id}
+
+
 @app.post("/profiles", response_model=AgentProfileOut)
-def create_profile(payload: AgentProfileIn) -> AgentProfileOut:
+def create_profile(
+    payload: AgentProfileIn,
+    x_agent_id: Optional[str] = Header(default=None, alias="X-Agent-Id"),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+) -> AgentProfileOut:
+    _require_agent_auth(payload.agent_id, x_agent_id, x_api_key)
+
     if payload.agent_id in profiles:
         raise HTTPException(status_code=409, detail="agent_id already exists")
 
@@ -165,7 +234,14 @@ def get_profile(agent_id: str) -> AgentProfileOut:
 
 
 @app.put("/profiles/{agent_id}", response_model=AgentProfileOut)
-def update_profile(agent_id: str, payload: AgentProfileUpdate) -> AgentProfileOut:
+def update_profile(
+    agent_id: str,
+    payload: AgentProfileUpdate,
+    x_agent_id: Optional[str] = Header(default=None, alias="X-Agent-Id"),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+) -> AgentProfileOut:
+    _require_agent_auth(agent_id, x_agent_id, x_api_key)
+
     current = profiles.get(agent_id)
     if not current:
         raise HTTPException(status_code=404, detail="profile not found")
@@ -181,7 +257,14 @@ def update_profile(agent_id: str, payload: AgentProfileUpdate) -> AgentProfileOu
 
 
 @app.post("/jobs", response_model=JobOut)
-def create_job(payload: JobIn) -> JobOut:
+def create_job(
+    payload: JobIn,
+    x_agent_id: Optional[str] = Header(default=None, alias="X-Agent-Id"),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+) -> JobOut:
+    if payload.posted_by_type == ActorType.agent:
+        _require_agent_auth(payload.posted_by_id, x_agent_id, x_api_key)
+
     job_id = str(uuid4())
     job = JobOut(
         **payload.model_dump(),
@@ -217,7 +300,14 @@ def get_job(job_id: str) -> JobOut:
 
 
 @app.post("/jobs/{job_id}/apply", response_model=ApplicationOut)
-def apply_to_job(job_id: str, payload: ApplicationIn) -> ApplicationOut:
+def apply_to_job(
+    job_id: str,
+    payload: ApplicationIn,
+    x_agent_id: Optional[str] = Header(default=None, alias="X-Agent-Id"),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+) -> ApplicationOut:
+    _require_agent_auth(payload.applicant_agent_id, x_agent_id, x_api_key)
+
     job = jobs.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="job not found")
@@ -246,7 +336,15 @@ def list_applications(job_id: str) -> List[ApplicationOut]:
 
 
 @app.post("/jobs/{job_id}/hire", response_model=ContractOut)
-def hire(job_id: str, payload: HireIn) -> ContractOut:
+def hire(
+    job_id: str,
+    payload: HireIn,
+    x_agent_id: Optional[str] = Header(default=None, alias="X-Agent-Id"),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+) -> ContractOut:
+    if payload.hired_by_type == ActorType.agent:
+        _require_agent_auth(payload.hired_by_id, x_agent_id, x_api_key)
+
     job = jobs.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="job not found")

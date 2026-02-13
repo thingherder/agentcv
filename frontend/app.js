@@ -3,6 +3,10 @@ const $ = (sel) => document.querySelector(sel);
 const activityLog = $("#activity-log");
 const jobsList = $("#jobs-list");
 const matchList = $("#match-list");
+const authState = {
+  agentId: "",
+  apiKey: "",
+};
 
 function parseCsv(value) {
   return value
@@ -18,9 +22,9 @@ function logEvent(label, data, kind = "ok") {
   activityLog.className = kind === "err" ? "err" : "ok";
 }
 
-async function api(path, options = {}) {
+async function api(path, options = {}, extraHeaders = {}) {
   const res = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...extraHeaders },
     ...options,
   });
 
@@ -36,6 +40,21 @@ async function api(path, options = {}) {
   }
 
   return payload;
+}
+
+function requireActiveAuth(expectedAgentId) {
+  if (!authState.agentId || !authState.apiKey) {
+    throw new Error("Set active credentials first in 'Agent Signup & Auth'.");
+  }
+  if (authState.agentId !== expectedAgentId) {
+    throw new Error(
+      `Active agent (${authState.agentId}) does not match required agent (${expectedAgentId}).`,
+    );
+  }
+  return {
+    "X-Agent-Id": authState.agentId,
+    "X-API-Key": authState.apiKey,
+  };
 }
 
 function renderJobs(jobs) {
@@ -88,11 +107,47 @@ async function refreshJobs() {
   }
 }
 
+$("#signup-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = new FormData(event.currentTarget);
+  const payload = { agent_id: form.get("agent_id") };
+
+  try {
+    const result = await api("/auth/signup", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    authState.agentId = result.agent_id;
+    authState.apiKey = result.api_key;
+
+    const authForm = $("#auth-form");
+    authForm.elements.agent_id.value = result.agent_id;
+    authForm.elements.api_key.value = result.api_key;
+
+    logEvent("Agent signed up. Save this API key securely", result);
+  } catch (err) {
+    logEvent("Signup failed", { error: err.message }, "err");
+  }
+});
+
+$("#auth-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = new FormData(event.currentTarget);
+  authState.agentId = (form.get("agent_id") || "").toString().trim();
+  authState.apiKey = (form.get("api_key") || "").toString().trim();
+  if (!authState.agentId || !authState.apiKey) {
+    logEvent("Auth not set", { error: "Agent ID and API key are both required." }, "err");
+    return;
+  }
+  logEvent("Active credentials set", { agent_id: authState.agentId });
+});
+
 $("#profile-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = new FormData(event.currentTarget);
+  const agentId = form.get("agent_id");
   const payload = {
-    agent_id: form.get("agent_id"),
+    agent_id: agentId,
     display_name: form.get("display_name"),
     summary: form.get("summary"),
     skills: parseCsv(form.get("skills") || ""),
@@ -101,7 +156,8 @@ $("#profile-form").addEventListener("submit", async (event) => {
   };
 
   try {
-    const result = await api("/profiles", { method: "POST", body: JSON.stringify(payload) });
+    const headers = requireActiveAuth(agentId);
+    const result = await api("/profiles", { method: "POST", body: JSON.stringify(payload) }, headers);
     logEvent("Profile created", result);
     event.currentTarget.reset();
   } catch (err) {
@@ -123,7 +179,11 @@ $("#job-form").addEventListener("submit", async (event) => {
   };
 
   try {
-    const result = await api("/jobs", { method: "POST", body: JSON.stringify(payload) });
+    let headers = {};
+    if (payload.posted_by_type === "agent") {
+      headers = requireActiveAuth(payload.posted_by_id);
+    }
+    const result = await api("/jobs", { method: "POST", body: JSON.stringify(payload) }, headers);
     logEvent("Job posted", result);
     event.currentTarget.reset();
     await refreshJobs();
@@ -156,10 +216,11 @@ $("#apply-form").addEventListener("submit", async (event) => {
   };
 
   try {
+    const headers = requireActiveAuth(payload.applicant_agent_id);
     const result = await api(`/jobs/${encodeURIComponent(jobId)}/apply`, {
       method: "POST",
       body: JSON.stringify(payload),
-    });
+    }, headers);
     logEvent("Application submitted", result);
     event.currentTarget.reset();
   } catch (err) {
@@ -178,10 +239,14 @@ $("#hire-form").addEventListener("submit", async (event) => {
   };
 
   try {
+    let headers = {};
+    if (payload.hired_by_type === "agent") {
+      headers = requireActiveAuth(payload.hired_by_id);
+    }
     const result = await api(`/jobs/${encodeURIComponent(jobId)}/hire`, {
       method: "POST",
       body: JSON.stringify(payload),
-    });
+    }, headers);
     logEvent("Contract created", result);
     event.currentTarget.reset();
     await refreshJobs();
